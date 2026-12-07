@@ -714,9 +714,9 @@ BEGIN
       INNER JOIN dbo.KTA_T_D_Billing d ON d.KeyHD=h.KeyHD
       INNER JOIN dbo.KTA_M_Income i
         ON i.CompanyID=h.CompanyID AND i.LocationID=h.LocationID AND i.IncomeCode=d.IncomeCode
-      LEFT JOIN dbo.KTA_M_Unit u
+      INNER JOIN dbo.KTA_M_Unit u
         ON u.CompanyID=h.CompanyID AND u.LocationID=h.LocationID AND u.UnitNo=h.UnitNo
-      LEFT JOIN dbo.KTA_M_RoomType r
+      INNER JOIN dbo.KTA_M_RoomType r
         ON r.CompanyID=u.CompanyID AND r.LocationID=u.LocationID AND r.RoomType=u.RoomType
       WHERE h.CompanyID=@CompanyID AND h.LocationID=@LocationID
         AND CONVERT(varchar(6),h.BillDate,112)=CONVERT(varchar(6),@PeriodCAR,112)
@@ -746,10 +746,10 @@ BEGIN
 
       /* SKF component emitted immediately after MFE, using SKF account mapping. */
       SELECT s.BillingNo,'MFE',1,'SKF',
-             skf.CrAccount,skf.DeptID,skf.Description,'',
+             skf.CrAccount,skf.DeptID,CAST(skf.Description AS varchar(50)),'',
              s.CurrencyID,s.Area*s.SinkingFund
       FROM SourceRows s
-      INNER JOIN dbo.KTA_M_Income skf
+      LEFT JOIN dbo.KTA_M_Income skf
         ON skf.CompanyID=s.CompanyID AND skf.LocationID=s.LocationID AND skf.IncomeCode='SKF'
       WHERE s.IncomeCode='MFE'
    ),
