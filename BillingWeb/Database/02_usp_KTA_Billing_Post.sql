@@ -232,6 +232,239 @@ BEGIN
 
    CREATE CLUSTERED INDEX IX_LPC_Unit_KeyHD ON #LPC(UnitNo,KeyHD,RecordType,RKDate);
 
+   /*
+     Set-based LPC calculation.
+     - Build the legacy C_Break groups by UnitNo + KeyHD.
+     - Calculate each RecordType=4 balance from the ordered rows preceding it.
+     - Calculate the group-end penalty and the legacy AIR exception.
+     - Emit one PEC per unit, matching the VB6 end-of-unit boundary.
+     SQL Server 2008 compatible: no ordered SUM() OVER() is used.
+   */
+   DECLARE @LPCMonth int,@LPCPeriod1 smalldatetime;
+   SET @LPCMonth=DAY(@PrevPeriod);
+   SET @LPCPeriod1=CASE WHEN MONTH(@Period)=3
+                        THEN DATEADD(day,1,DATEADD(month,DATEDIFF(month,0,@Period),0))
+                        ELSE @PrevPeriod END;
+
+   SELECT
+      DENSE_RANK() OVER(PARTITION BY l.UnitNo ORDER BY l.KeyHD) AS GroupNo,
+      ROW_NUMBER() OVER
+      (
+        PARTITION BY l.UnitNo,l.KeyHD
+        ORDER BY CASE WHEN l.RecordType='1' THEN 1
+                      WHEN l.RecordType='3' THEN 2 ELSE 3 END,
+                 l.RKDate,l.RefNo,l.RecordType
+      ) AS GroupRowNo,
+      l.*
+   INTO #LPCOrdered
+   FROM #LPC l;
+
+   CREATE UNIQUE CLUSTERED INDEX IX_LPCOrdered_Group
+     ON #LPCOrdered(UnitNo,KeyHD,GroupRowNo);
+
+   SELECT o.UnitNo,o.KeyHD,MAX(o.GroupNo) GroupNo,
+          MAX(CASE WHEN o.GroupRowNo=1 THEN o.Amount END) InitialAmount,
+          MAX(CASE WHEN o.GroupRowNo=1 THEN o.DocumentNo END) DocumentNo,
+          MAX(CASE WHEN o.GroupRowNo=1 THEN o.DocumentDate END) DocumentDate,
+          MAX(CASE WHEN o.GroupRowNo=1 THEN o.DueDate END) DueDate,
+          MAX(CASE WHEN o.GroupRowNo=1 THEN o.IncomeCode END) IncomeCode,
+          MAX(CASE WHEN o.GroupRowNo=1 THEN o.CurrencyID END) CurrencyID,
+          MAX(CASE WHEN o.GroupRowNo=1 THEN o.OwnerID END) OwnerID,
+          MAX(CASE WHEN o.GroupRowNo=1 THEN o.StartDate END) StartDate,
+          MAX(CASE WHEN o.GroupRowNo=1 THEN o.EndDate END) EndDate
+   INTO #LPCGroup
+   FROM #LPCOrdered o
+   GROUP BY o.UnitNo,o.KeyHD;
+
+   ALTER TABLE #LPCGroup ADD EndBalance money NULL;
+
+   UPDATE g
+      SET EndBalance=g.InitialAmount-ISNULL(x.DeductionAmount,0)
+   FROM #LPCGroup g
+   OUTER APPLY
+   (
+      SELECT SUM(o.Amount) DeductionAmount
+      FROM #LPCOrdered o
+      WHERE o.UnitNo=g.UnitNo AND o.KeyHD=g.KeyHD
+        AND o.RecordType<>'1' AND o.RKDate<=o.EndDate
+   ) x;
+
+   CREATE UNIQUE CLUSTERED INDEX IX_LPCGroup_Unit_Group
+     ON #LPCGroup(UnitNo,GroupNo);
+
+   CREATE TABLE #LPCCalc
+   (
+      UnitNo varchar(10) NOT NULL,
+      GroupNo int NOT NULL,
+      KeyHD int NOT NULL,
+      BillingNo varchar(10) NOT NULL,
+      IncomeCode varchar(3) NOT NULL,
+      SeqNo int NOT NULL,
+      BillDate smalldatetime NOT NULL,
+      DueDate smalldatetime NOT NULL,
+      OwnerID varchar(10) NOT NULL,
+      CurrencyID varchar(3) NOT NULL,
+      BillAmount money NOT NULL,
+      CalDay int NOT NULL,
+      CalMonth int NOT NULL,
+      CalAmount money NOT NULL,
+      CalPersen money NOT NULL,
+      Charges money NOT NULL,
+      RKDate smalldatetime NULL
+   );
+
+   ;WITH QualifiedRows AS
+   (
+      SELECT r.UnitNo,r.GroupNo,r.KeyHD,g.DocumentNo,g.IncomeCode,
+             g.DocumentDate,g.DueDate,g.OwnerID,g.CurrencyID,g.StartDate,g.EndDate,
+             r.GroupRowNo,r.Amount,r.RKDate,
+             ROW_NUMBER() OVER
+             (
+               PARTITION BY r.UnitNo,r.KeyHD
+               ORDER BY r.GroupRowNo
+             ) SeqNo,
+             b.BalanceBefore
+      FROM #LPCOrdered r
+      INNER JOIN #LPCGroup g
+        ON g.UnitNo=r.UnitNo AND g.KeyHD=r.KeyHD
+      CROSS APPLY
+      (
+         SELECT g.InitialAmount-ISNULL(SUM(p.Amount),0) BalanceBefore
+         FROM #LPCOrdered p
+         WHERE p.UnitNo=r.UnitNo AND p.KeyHD=r.KeyHD
+           AND p.GroupRowNo<r.GroupRowNo
+           AND p.RecordType<>'1' AND p.RKDate<=p.EndDate
+      ) b
+      WHERE r.RecordType='4'
+        AND r.RKDate>=g.StartDate AND r.RKDate<=g.EndDate
+        AND r.RKDate>g.DueDate
+   )
+   INSERT #LPCCalc
+   (UnitNo,GroupNo,KeyHD,BillingNo,IncomeCode,SeqNo,BillDate,DueDate,OwnerID,CurrencyID,
+    BillAmount,CalDay,CalMonth,CalAmount,CalPersen,Charges,RKDate)
+   SELECT UnitNo,GroupNo,KeyHD,DocumentNo,IncomeCode,SeqNo,DocumentDate,DueDate,OwnerID,CurrencyID,
+          CASE WHEN BalanceBefore>Amount THEN Amount ELSE BalanceBefore END,
+          DATEDIFF(day,StartDate,RKDate)+1,@LPCMonth,
+          CASE WHEN BalanceBefore>Amount THEN Amount ELSE BalanceBefore END,
+          @Penalty,
+          ROUND((DATEDIFF(day,StartDate,RKDate)+1.0)/NULLIF(@LPCMonth,0)*
+                (CASE WHEN BalanceBefore>Amount THEN Amount ELSE BalanceBefore END)*(@Penalty/100.0),0),
+          RKDate
+   FROM QualifiedRows;
+
+   /* Group-end penalty: one last calculation row when the remaining balance is chargeable. */
+   INSERT #LPCCalc
+   (UnitNo,GroupNo,KeyHD,BillingNo,IncomeCode,SeqNo,BillDate,DueDate,OwnerID,CurrencyID,
+    BillAmount,CalDay,CalMonth,CalAmount,CalPersen,Charges,RKDate)
+   SELECT g.UnitNo,g.GroupNo,g.KeyHD,g.DocumentNo,g.IncomeCode,ISNULL(q.QualifiedCount,0)+1,
+          g.DocumentDate,g.DueDate,g.OwnerID,g.CurrencyID,
+          g.EndBalance,DATEDIFF(day,g.StartDate,g.EndDate)+1,@LPCMonth,
+          g.EndBalance,@Penalty,
+          ROUND(g.EndBalance*(DATEDIFF(day,g.StartDate,g.EndDate)+1.0)/
+                NULLIF(@LPCMonth,0)*(@Penalty/100.0),0),
+          NULL
+   FROM #LPCGroup g
+   OUTER APPLY
+   (
+      SELECT COUNT(*) QualifiedCount
+      FROM #LPCCalc c
+      WHERE c.UnitNo=g.UnitNo AND c.GroupNo=g.GroupNo
+   ) q
+   WHERE g.EndBalance>0
+     AND CONVERT(varchar(6),g.DueDate,112)<=CONVERT(varchar(6),@LPCPeriod1,112);
+
+   /*
+     VB6 saves the first negative AIR group (202511) at a KeyHD boundary,
+     then evaluates its special charge at the final KeyHD boundary.
+   */
+   ;WITH AirCandidates AS
+   (
+      SELECT g.UnitNo,g.EndBalance SavedAmount,g.IncomeCode SavedIncomeCode,
+             ROW_NUMBER() OVER(PARTITION BY g.UnitNo ORDER BY g.GroupNo) rn
+      FROM #LPCGroup g
+      WHERE g.EndBalance<0 AND g.IncomeCode='AIR'
+        AND CONVERT(varchar(6),g.DocumentDate,112)='202511'
+        AND g.GroupNo<
+            (SELECT MAX(g2.GroupNo) FROM #LPCGroup g2 WHERE g2.UnitNo=g.UnitNo)
+   )
+   SELECT UnitNo,SavedAmount,SavedIncomeCode
+   INTO #LPCSavedAir
+   FROM AirCandidates
+   WHERE rn=1;
+
+   ;WITH LastCharge AS
+   (
+      SELECT c.UnitNo,c.Charges,
+             ROW_NUMBER() OVER
+             (PARTITION BY c.UnitNo ORDER BY c.GroupNo DESC,c.SeqNo DESC) rn
+      FROM #LPCCalc c
+   )
+   SELECT UnitNo,Charges
+   INTO #LPCLastCharge
+   FROM LastCharge
+   WHERE rn=1;
+
+   ;WITH LastRK AS
+   (
+      SELECT c.UnitNo,c.RKDate,
+             ROW_NUMBER() OVER
+             (PARTITION BY c.UnitNo ORDER BY c.GroupNo DESC,c.SeqNo DESC) rn
+      FROM #LPCCalc c
+      WHERE c.RKDate IS NOT NULL
+   )
+   SELECT UnitNo,RKDate
+   INTO #LPCLastRK
+   FROM LastRK
+   WHERE rn=1;
+
+   SELECT UnitNo,MAX(GroupNo) GroupNo
+   INTO #LPCLastGroup
+   FROM #LPCGroup
+   GROUP BY UnitNo;
+
+   /* Special AIR row is appended after all normal calculations for the final KeyHD. */
+   INSERT #LPCCalc
+   (UnitNo,GroupNo,KeyHD,BillingNo,IncomeCode,SeqNo,BillDate,DueDate,OwnerID,CurrencyID,
+    BillAmount,CalDay,CalMonth,CalAmount,CalPersen,Charges,RKDate)
+   SELECT g.UnitNo,g.GroupNo,g.KeyHD,g.DocumentNo,a.SavedIncomeCode,
+          ISNULL(s.LastSeqNo,0)+1,g.DocumentDate,g.DueDate,g.OwnerID,g.CurrencyID,
+          a.SavedAmount,DATEDIFF(day,g.StartDate,r.RKDate)+1,@LPCMonth,
+          a.SavedAmount,@Penalty,
+          ROUND(a.SavedAmount*(DATEDIFF(day,g.StartDate,r.RKDate)+1.0)/
+                NULLIF(@LPCMonth,0)*(@Penalty/100.0),0),
+          r.RKDate
+   FROM #LPCLastGroup lg
+   INNER JOIN #LPCGroup g ON g.UnitNo=lg.UnitNo AND g.GroupNo=lg.GroupNo
+   INNER JOIN #LPCSavedAir a ON a.UnitNo=g.UnitNo
+   INNER JOIN #LPCLastCharge c ON c.UnitNo=g.UnitNo AND c.Charges<>0
+   INNER JOIN #LPCLastRK r ON r.UnitNo=g.UnitNo
+   OUTER APPLY
+   (
+      SELECT MAX(x.SeqNo) LastSeqNo
+      FROM #LPCCalc x
+      WHERE x.UnitNo=g.UnitNo AND x.GroupNo=g.GroupNo
+   ) s
+   WHERE a.SavedAmount<0;
+
+   /* Persist LPC calculation detail set-wise for the complete billing batch. */
+   INSERT dbo.KTA_T_ProcessBilling_Calculation
+   (CompanyID,LocationID,Period,UnitNo,BillingNo,IncomeCode,SeqNo,BillDate,DueDate,OwnerID,CurrencyID,
+    BillAmount,CalDay,CalMonth,CalAmount,CalPersen,Charges,UpdateUser,UpdateDate)
+   SELECT @CompanyID,@LocationID,CONVERT(varchar(6),@PeriodCAR,112),UnitNo,BillingNo,IncomeCode,SeqNo,
+          BillDate,DueDate,OwnerID,CurrencyID,BillAmount,CalDay,CalMonth,CalAmount,CalPersen,Charges,
+          @UpdateUser,GETDATE()
+   FROM #LPCCalc;
+
+   /* VB6 emits one PEC after the complete unit's LPC groups have been processed. */
+   SELECT g.UnitNo,SUM(ISNULL(c.Charges,0)) TotalPenalty
+   INTO #LPC_PEC
+   FROM #LPCGroup g
+   LEFT JOIN #LPCCalc c ON c.UnitNo=g.UnitNo AND c.GroupNo=g.GroupNo
+   GROUP BY g.UnitNo
+   HAVING SUM(ISNULL(c.Charges,0))>@MinPEC;
+
+   CREATE UNIQUE CLUSTERED INDEX IX_LPC_PEC_Unit ON #LPC_PEC(UnitNo);
+
    DECLARE @RowID int,@MaxRowID int;
    SELECT @RowID=1,@MaxRowID=COUNT(*) FROM #Units;
 
@@ -383,113 +616,17 @@ BEGIN
         FROM dbo.KTA_T_D_Billing WHERE KeyHD=@KeyHD;
       END
 
-      /* Legacy VB6 LPC state machine over the batch-wide #LPC rows. */
-      DECLARE @LPCBreak int=9,@LPCKeyHD int,@LPCDueDate smalldatetime,@LPCOuts money,
-              @LPCMonth int=DAY(@PrevPeriod),@LPCTotPenalty money=0,@LPCDoc varchar(10),
-              @LPCStart smalldatetime,@LPCEnd smalldatetime,@LPCCharges money=0,
-              @LPCSeq int,@LPCCal money,@LPCBillDate smalldatetime,@LPCOwner varchar(10),
-              @LPCUnit varchar(10),@LPCIncome varchar(3),@LPCCurrency varchar(3),
-              @LPCOuts1 money=0,@LPCIncome1 varchar(3)='',@LPCRKDate1 smalldatetime,
-              @LPCPeriod1 smalldatetime;
+      /* LPC detail calculations were prepared once for all units above. */
+      INSERT dbo.KTA_T_D_Billing
+      (KeyHD,SeqNo,IncomeCode,Amount,InvoiceNo,InvoiceDate,PhoneNo,Description)
+      SELECT @KeyHD,@Seq+1,'PEC',TotalPenalty,'','19000101','',''
+      FROM #LPC_PEC
+      WHERE UnitNo=@UnitNo;
 
-      SET @LPCPeriod1=CASE WHEN MONTH(@Period)=3
-                           THEN DATEADD(day,1,DATEADD(month,DATEDIFF(month,0,@Period),0))
-                           ELSE @PrevPeriod END;
-
-      DECLARE lpc_cur CURSOR LOCAL FAST_FORWARD FOR
-       SELECT KeyHD,DocumentNo,DocumentDate,DueDate,IncomeCode,CurrencyID,UnitNo,OwnerID,
-              BillDate,RecordType,RefNo,RKDate,Amount,StartDate,EndDate,OffsetAmount
-       FROM #LPC
-       WHERE UnitNo=@UnitNo
-       ORDER BY KeyHD,CASE WHEN RecordType='1' THEN 1 WHEN RecordType='3' THEN 2 ELSE 3 END,RKDate;
-
-      DECLARE @nKey int,@nDoc varchar(10),@nDocDate smalldatetime,@nDue smalldatetime,
-              @nIncome varchar(3),@nCur varchar(3),@nUnit varchar(10),@nOwner varchar(10),
-              @nBill smalldatetime,@nRT varchar(2),@nRef varchar(10),@nRK smalldatetime,
-              @nAmt money,@nStart smalldatetime,@nEnd smalldatetime,@nOffset money;
-
-      OPEN lpc_cur;
-      FETCH NEXT FROM lpc_cur INTO @nKey,@nDoc,@nDocDate,@nDue,@nIncome,@nCur,@nUnit,@nOwner,
-        @nBill,@nRT,@nRef,@nRK,@nAmt,@nStart,@nEnd,@nOffset;
-
-      WHILE @@FETCH_STATUS=0
-      BEGIN
-       IF @LPCBreak>0
-       BEGIN
-        SET @LPCCurrency=@nCur; SET @LPCOuts=@nAmt; SET @LPCKeyHD=@nKey; SET @LPCSeq=0;
-        SET @LPCDueDate=@nDue; SET @LPCDoc=@nDoc; SET @LPCStart=@nStart; SET @LPCEnd=@nEnd;
-        SET @LPCBillDate=@nDocDate; SET @LPCOwner=@nOwner; SET @LPCUnit=@nUnit; SET @LPCIncome=@nIncome;
-        IF @LPCBreak>1 SET @LPCTotPenalty=0;
-       END
-
-       IF @nRT='4' AND @nRK>=@LPCStart AND @nRK<=@LPCEnd AND @nRK>@LPCDueDate
-       BEGIN
-        SET @LPCCal=CASE WHEN @LPCOuts>@nAmt THEN @nAmt ELSE @LPCOuts END;
-        SET @LPCCharges=ROUND((DATEDIFF(day,@LPCStart,@nRK)+1.0)/NULLIF(@LPCMonth,0)*@LPCCal*(@Penalty/100.0),0);
-        SET @LPCTotPenalty=@LPCTotPenalty+@LPCCharges; SET @LPCSeq=@LPCSeq+1;
-        INSERT dbo.KTA_T_ProcessBilling_Calculation
-        (CompanyID,LocationID,Period,UnitNo,BillingNo,IncomeCode,SeqNo,BillDate,DueDate,OwnerID,CurrencyID,
-         BillAmount,CalDay,CalMonth,CalAmount,CalPersen,Charges,UpdateUser,UpdateDate)
-        VALUES(@CompanyID,@LocationID,CONVERT(varchar(6),@PeriodCAR,112),@LPCUnit,@LPCDoc,@LPCIncome,@LPCSeq,
-         @LPCBillDate,@LPCDueDate,@LPCOwner,@LPCCurrency,@LPCCal,DATEDIFF(day,@LPCStart,@nRK)+1,@LPCMonth,
-         @LPCCal,@Penalty,@LPCCharges,@UpdateUser,GETDATE());
-        SET @LPCRKDate1=@nRK;
-       END
-
-       IF @nRT<>'1' AND @nRK<=@nEnd SET @LPCOuts=@LPCOuts-@nAmt;
-
-       FETCH NEXT FROM lpc_cur INTO @nKey,@nDoc,@nDocDate,@nDue,@nIncome,@nCur,@nUnit,@nOwner,
-        @nBill,@nRT,@nRef,@nRK,@nAmt,@nStart,@nEnd,@nOffset;
-
-       IF @@FETCH_STATUS<>0 SET @LPCBreak=9;
-       ELSE IF @nKey<>@LPCKeyHD SET @LPCBreak=1;
-       ELSE SET @LPCBreak=0;
-
-       -- Legacy VB6 special case retained exactly: AIR negative balance for 202511.
-       IF @LPCBreak=1 AND @LPCOuts<0 AND @LPCOuts1=0
-          AND @LPCIncome='AIR' AND CONVERT(varchar(6),@LPCBillDate,112)='202511'
-       BEGIN
-          SET @LPCOuts1=@LPCOuts;
-          SET @LPCIncome1=@LPCIncome;
-       END
-
-       IF @LPCBreak>0
-       BEGIN
-        IF @LPCOuts>0 AND CONVERT(varchar(6),@LPCDueDate,112)<=CONVERT(varchar(6),@LPCPeriod1,112)
-        BEGIN
-         SET @LPCCharges=ROUND(@LPCOuts*(DATEDIFF(day,@LPCStart,@LPCEnd)+1.0)/NULLIF(@LPCMonth,0)*(@Penalty/100.0),0);
-         SET @LPCTotPenalty=@LPCTotPenalty+@LPCCharges; SET @LPCSeq=@LPCSeq+1;
-         INSERT dbo.KTA_T_ProcessBilling_Calculation
-         (CompanyID,LocationID,Period,UnitNo,BillingNo,IncomeCode,SeqNo,BillDate,DueDate,OwnerID,CurrencyID,
-          BillAmount,CalDay,CalMonth,CalAmount,CalPersen,Charges,UpdateUser,UpdateDate)
-         VALUES(@CompanyID,@LocationID,CONVERT(varchar(6),@PeriodCAR,112),@LPCUnit,@LPCDoc,@LPCIncome,@LPCSeq,
-          @LPCBillDate,@LPCDueDate,@LPCOwner,@LPCCurrency,@LPCOuts,DATEDIFF(day,@LPCStart,@LPCEnd)+1,@LPCMonth,
-          @LPCOuts,@Penalty,@LPCCharges,@UpdateUser,GETDATE());
-        END
-
-        IF @LPCBreak>1 AND @LPCOuts1<0 AND @LPCCharges<>0
-        BEGIN
-         SET @LPCCharges=ROUND(@LPCOuts1*(DATEDIFF(day,@LPCStart,@LPCRKDate1)+1.0)/NULLIF(@LPCMonth,0)*(@Penalty/100.0),0);
-         SET @LPCTotPenalty=@LPCTotPenalty+@LPCCharges; SET @LPCSeq=@LPCSeq+1;
-         INSERT dbo.KTA_T_ProcessBilling_Calculation
-         (CompanyID,LocationID,Period,UnitNo,BillingNo,IncomeCode,SeqNo,BillDate,DueDate,OwnerID,CurrencyID,
-          BillAmount,CalDay,CalMonth,CalAmount,CalPersen,Charges,UpdateUser,UpdateDate)
-         VALUES(@CompanyID,@LocationID,CONVERT(varchar(6),@PeriodCAR,112),@LPCUnit,@LPCDoc,@LPCIncome1,@LPCSeq,
-          @LPCBillDate,@LPCDueDate,@LPCOwner,@LPCCurrency,@LPCOuts1,DATEDIFF(day,@LPCStart,@LPCRKDate1)+1,@LPCMonth,
-          @LPCOuts1,@Penalty,@LPCCharges,@UpdateUser,GETDATE());
-        END
-
-        SET @LPCOuts1=0; SET @LPCIncome1='';
-        IF @LPCTotPenalty>@MinPEC
-        BEGIN
-         SET @Seq=@Seq+1;
-         INSERT dbo.KTA_T_D_Billing(KeyHD,SeqNo,IncomeCode,Amount,InvoiceNo,InvoiceDate,PhoneNo,Description)
-         VALUES(@KeyHD,@Seq,'PEC',@LPCTotPenalty,'','19000101','','');
-         SET @Total=@Total+@LPCTotPenalty;
-        END
-       END
-      END
-      CLOSE lpc_cur; DEALLOCATE lpc_cur;
+      SELECT @Seq=@Seq+COUNT(*),
+             @Total=@Total+ISNULL(SUM(TotalPenalty),0)
+      FROM #LPC_PEC
+      WHERE UnitNo=@UnitNo;
 
       UPDATE dbo.KTA_T_H_Billing
       SET NewBilling=@Total,NewBalance=Previous+@Total-Payment
@@ -498,13 +635,21 @@ BEGIN
       SET @RowID=@RowID+1;
    END
 
+   DROP TABLE #LPC_PEC;
+   DROP TABLE #LPCLastGroup;
+   DROP TABLE #LPCLastRK;
+   DROP TABLE #LPCLastCharge;
+   DROP TABLE #LPCSavedAir;
+   DROP TABLE #LPCCalc;
+   DROP TABLE #LPCGroup;
+   DROP TABLE #LPCOrdered;
    DROP TABLE #LPC;
    DROP TABLE #Units;
    DROP TABLE #BillingMember;
    DROP TABLE #BillingCard;
    DROP TABLE #BillingMonthly;
 
-   /* Outstanding + Sales Journal: exact VB6 grouping boundaries. */
+   /* Outstanding + Sales Journal are posted from grouped batch sets. */
    ;WITH BI AS
    (
     SELECT h.BillingNo,h.CompanyID,h.LocationID,h.UnitNo,h.OwnerID,h.BillDate,h.DueDate,h.CurrencyID,
@@ -553,71 +698,86 @@ BEGIN
    SELECT @CompanyID,@LocationID,BillingNo,'1',0,'',BillDate,DueDate,CurrencyID,TotalAmount,
           UnitNo,'',1,0,@UpdateUser,GETDATE(),0,'','B',0,0 FROM SJ;
 
-   DECLARE sj_cur CURSOR LOCAL FAST_FORWARD FOR
-    SELECT h.BillingNo,d.IncomeCode,SUM(d.Amount),MAX(d.PhoneNo),
-           MAX(i.CrAccount),MAX(i.DeptID),MAX(i.Description),h.CurrencyID,h.UnitNo
-    FROM dbo.KTA_T_H_Billing h
-    JOIN dbo.KTA_T_D_Billing d ON d.KeyHD=h.KeyHD
-    JOIN dbo.KTA_M_Income i ON i.CompanyID=h.CompanyID AND i.LocationID=h.LocationID AND i.IncomeCode=d.IncomeCode
-    WHERE h.CompanyID=@CompanyID AND h.LocationID=@LocationID
-      AND CONVERT(varchar(6),h.BillDate,112)=CONVERT(varchar(6),@PeriodCAR,112)
-      AND h.PrintCode=0 AND d.InvoiceNo=''
-    GROUP BY h.BillingNo,d.IncomeCode,h.CurrencyID,h.UnitNo
-    ORDER BY h.BillingNo,d.IncomeCode;
+   /*
+     Sales Journal detail is already grouped by BillingNo + IncomeCode.
+     Expand MFE into MFE and SKF rows, then number all detail lines per BillingNo.
+   */
+   ;WITH SourceRows AS
+   (
+      SELECT h.BillingNo,h.CompanyID,h.LocationID,d.IncomeCode,
+             SUM(d.Amount) Amount,MAX(d.PhoneNo) PhoneNo,
+             MAX(i.CrAccount) CrAccount,MAX(i.DeptID) DeptID,
+             MAX(i.Description) IncomeDescription,h.CurrencyID,h.UnitNo,
+             MAX(r.Area) Area,MAX(r.MaintenanceFee) MaintenanceFee,
+             MAX(r.SinkingFund) SinkingFund
+      FROM dbo.KTA_T_H_Billing h
+      INNER JOIN dbo.KTA_T_D_Billing d ON d.KeyHD=h.KeyHD
+      INNER JOIN dbo.KTA_M_Income i
+        ON i.CompanyID=h.CompanyID AND i.LocationID=h.LocationID AND i.IncomeCode=d.IncomeCode
+      LEFT JOIN dbo.KTA_M_Unit u
+        ON u.CompanyID=h.CompanyID AND u.LocationID=h.LocationID AND u.UnitNo=h.UnitNo
+      LEFT JOIN dbo.KTA_M_RoomType r
+        ON r.CompanyID=u.CompanyID AND r.LocationID=u.LocationID AND r.RoomType=u.RoomType
+      WHERE h.CompanyID=@CompanyID AND h.LocationID=@LocationID
+        AND CONVERT(varchar(6),h.BillDate,112)=CONVERT(varchar(6),@PeriodCAR,112)
+        AND h.PrintCode=0 AND d.InvoiceNo=''
+      GROUP BY h.BillingNo,h.CompanyID,h.LocationID,d.IncomeCode,h.CurrencyID,h.UnitNo
+   ),
+   JournalLines AS
+   (
+      /* All ordinary income codes, including TEC's phone number description. */
+      SELECT s.BillingNo,s.IncomeCode SortIncome,0 LineOrder,s.IncomeCode LineIncome,
+             s.CrAccount,s.DeptID,s.IncomeDescription Description1,
+             CASE WHEN s.IncomeCode='TEC' THEN 'Phone No. '+ISNULL(s.PhoneNo,'') ELSE '' END Description2,
+             s.CurrencyID,s.Amount OriginalAmount
+      FROM SourceRows s
+      WHERE s.IncomeCode<>'MFE'
 
-   DECLARE @SBillingNo varchar(10),@SIncome varchar(3),@SAmount money,@SPhone varchar(15),
-           @SCr varchar(10),@SDept varchar(10),@SDesc varchar(50),@SCur varchar(3),@SUnit varchar(5),
-           @SJSKey int,@SJSeq tinyint,@MFEArea money,@MFEMFee money,@MFESF money,
-           @SKFAccount varchar(10),@SKFDept varchar(10),@SKFDesc varchar(50);
+      UNION ALL
 
-   SELECT @SKFAccount=CrAccount,@SKFDept=DeptID,@SKFDesc=Description
-   FROM dbo.KTA_M_Income WHERE CompanyID=@CompanyID AND LocationID=@LocationID AND IncomeCode='SKF';
+      /* MFE component. */
+      SELECT s.BillingNo,'MFE',0,'MFE',
+             s.CrAccount,s.DeptID,s.IncomeDescription,'',
+             s.CurrencyID,s.Area*s.MaintenanceFee
+      FROM SourceRows s
+      WHERE s.IncomeCode='MFE'
 
-   OPEN sj_cur;
-   FETCH NEXT FROM sj_cur INTO @SBillingNo,@SIncome,@SAmount,@SPhone,@SCr,@SDept,@SDesc,@SCur,@SUnit;
-   WHILE @@FETCH_STATUS=0
-   BEGIN
-    SELECT @SJSKey=KeyHD FROM dbo.AR_T_H_SalesJournal
-    WHERE CompanyID=@CompanyID AND LocationID=@LocationID AND DocumentNo=@SBillingNo;
-    SELECT @SJSeq=ISNULL(MAX(SeqNo),0) FROM dbo.AR_T_D_SalesJournal WHERE KeyHD=@SJSKey;
+      UNION ALL
 
-    IF @SIncome='MFE'
-    BEGIN
-     SELECT TOP 1 @MFEArea=r.Area,@MFEMFee=r.MaintenanceFee,@MFESF=r.SinkingFund
-     FROM dbo.KTA_M_Unit u JOIN dbo.KTA_M_RoomType r
-       ON r.CompanyID=u.CompanyID AND r.LocationID=u.LocationID AND r.RoomType=u.RoomType
-     WHERE u.CompanyID=@CompanyID AND u.LocationID=@LocationID AND u.UnitNo=@SUnit;
+      /* SKF component emitted immediately after MFE, using SKF account mapping. */
+      SELECT s.BillingNo,'MFE',1,'SKF',
+             skf.CrAccount,skf.DeptID,skf.Description,'',
+             s.CurrencyID,s.Area*s.SinkingFund
+      FROM SourceRows s
+      INNER JOIN dbo.KTA_M_Income skf
+        ON skf.CompanyID=s.CompanyID AND skf.LocationID=s.LocationID AND skf.IncomeCode='SKF'
+      WHERE s.IncomeCode='MFE'
+   ),
+   NumberedLines AS
+   (
+      SELECT h.KeyHD,
+             ROW_NUMBER() OVER
+             (
+               PARTITION BY l.BillingNo
+               ORDER BY l.SortIncome,l.LineOrder,l.LineIncome
+             ) SeqNo,
+             l.LineIncome,l.CrAccount,l.DeptID,l.Description1,l.Description2,
+             l.CurrencyID,l.OriginalAmount
+      FROM JournalLines l
+      INNER JOIN dbo.AR_T_H_SalesJournal h
+        ON h.CompanyID=@CompanyID AND h.LocationID=@LocationID
+       AND h.DocumentNo=l.BillingNo
+   )
+   INSERT dbo.AR_T_D_SalesJournal
+   (KeyHD,SeqNo,SuiteNo,IncomeID,AccountCr,ProfitCenterNo,Description1,Description2,Description3,
+    CurrencyID,OriginalAmount,RpAmount,USAmount,VAT,TaxCode)
+   SELECT KeyHD,SeqNo,'',LineIncome,CrAccount,DeptID,Description1,Description2,'',
+          CurrencyID,OriginalAmount,
+          CASE WHEN CurrencyID='IDR' THEN OriginalAmount ELSE OriginalAmount*@AcctRate END,
+          CASE WHEN CurrencyID='IDR' THEN OriginalAmount/NULLIF(@AcctRate,0) ELSE OriginalAmount END,
+          0,NULL
+   FROM NumberedLines;
 
-     SET @SJSeq=@SJSeq+1;
-     INSERT dbo.AR_T_D_SalesJournal
-     (KeyHD,SeqNo,SuiteNo,IncomeID,AccountCr,ProfitCenterNo,Description1,Description2,Description3,CurrencyID,
-      OriginalAmount,RpAmount,USAmount,VAT,TaxCode)
-     VALUES(@SJSKey,@SJSeq,'','MFE',@SCr,@SDept,@SDesc,'','',@SCur,@MFEArea*@MFEMFee,
-      CASE WHEN @SCur='IDR' THEN @MFEArea*@MFEMFee ELSE @MFEArea*@MFEMFee*@AcctRate END,
-      CASE WHEN @SCur='IDR' THEN (@MFEArea*@MFEMFee)/NULLIF(@AcctRate,0) ELSE @MFEArea*@MFEMFee END,0,NULL);
-
-     SET @SJSeq=@SJSeq+1;
-     INSERT dbo.AR_T_D_SalesJournal
-     (KeyHD,SeqNo,SuiteNo,IncomeID,AccountCr,ProfitCenterNo,Description1,Description2,Description3,CurrencyID,
-      OriginalAmount,RpAmount,USAmount,VAT,TaxCode)
-     VALUES(@SJSKey,@SJSeq,'','SKF',@SKFAccount,@SKFDept,@SKFDesc,'','',@SCur,@MFEArea*@MFESF,
-      CASE WHEN @SCur='IDR' THEN @MFEArea*@MFESF ELSE @MFEArea*@MFESF*@AcctRate END,
-      CASE WHEN @SCur='IDR' THEN (@MFEArea*@MFESF)/NULLIF(@AcctRate,0) ELSE @MFEArea*@MFESF END,0,NULL);
-    END
-    ELSE
-    BEGIN
-     SET @SJSeq=@SJSeq+1;
-     INSERT dbo.AR_T_D_SalesJournal
-     (KeyHD,SeqNo,SuiteNo,IncomeID,AccountCr,ProfitCenterNo,Description1,Description2,Description3,CurrencyID,
-      OriginalAmount,RpAmount,USAmount,VAT,TaxCode)
-     VALUES(@SJSKey,@SJSeq,'',@SIncome,@SCr,@SDept,@SDesc,
-      CASE WHEN @SIncome='TEC' THEN 'Phone No. '+ISNULL(@SPhone,'') ELSE '' END,'',@SCur,@SAmount,
-      CASE WHEN @SCur='IDR' THEN @SAmount ELSE @SAmount*@AcctRate END,
-      CASE WHEN @SCur='IDR' THEN @SAmount/NULLIF(@AcctRate,0) ELSE @SAmount END,0,NULL);
-    END
-    FETCH NEXT FROM sj_cur INTO @SBillingNo,@SIncome,@SAmount,@SPhone,@SCr,@SDept,@SDesc,@SCur,@SUnit;
-   END
-   CLOSE sj_cur; DEALLOCATE sj_cur;
 
    UPDATE sj SET OriginalAmount=x.TotalAmount
    FROM dbo.AR_T_H_SalesJournal sj
