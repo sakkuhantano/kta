@@ -129,38 +129,54 @@ BEGIN
    );
    CREATE UNIQUE NONCLUSTERED INDEX IX_Units_UnitNo ON #Units(UnitNo);
 
+   /*
+     Aggregate payments separately. Payment stays zero for units with no rows,
+     avoiding an outer join against the multi-million-row outstanding detail.
+   */
+   CREATE TABLE #UnitPayment
+   (
+      CompanyID varchar(10) NOT NULL,
+      LocationID varchar(3) NOT NULL,
+      UnitNo varchar(5) NOT NULL,
+      Payment money NOT NULL,
+      PRIMARY KEY CLUSTERED(CompanyID,LocationID,UnitNo)
+   );
+
+   INSERT #UnitPayment(CompanyID,LocationID,UnitNo,Payment)
+   SELECT h.CompanyID,h.LocationID,h.UnitNo,
+          SUM(CASE WHEN d.RefNo='-' THEN 0 ELSE d.Amount END) Payment
+   FROM dbo.KTA_T_D_Outstanding d
+   INNER JOIN dbo.vw_KTA_T_H_Outstanding h ON h.KeyHD=d.KeyHD
+   WHERE h.CompanyID=@CompanyID AND h.LocationID=@LocationID
+     AND h.TxType IN ('W','B') AND h.LocationNo=''
+     AND d.RecordType IN ('3','4','5') AND d.RefNo<>'' AND d.RefDate<=h.EndDate
+     AND ((h.TxType='W' AND CONVERT(varchar(6),h.DocumentDate,112)=CONVERT(varchar(6),h.PrevPeriod,112)
+           AND CONVERT(varchar(6),d.RefDate,112)>=CONVERT(varchar(6),h.PrevPeriod,112))
+       OR (h.TxType='W' AND CONVERT(varchar(6),h.DocumentDate,112)<CONVERT(varchar(6),h.PrevPeriod,112)
+           AND d.RefDate>=h.StartDate)
+       OR (h.TxType='B' AND d.RefDate>=h.StartDate))
+   GROUP BY h.CompanyID,h.LocationID,h.UnitNo;
+
    INSERT #Units(RowID,UnitNo,OwnerID,CurrencyID,Area,MaintenanceFee,SinkingFund,SendHardCopy,
                  HandOverDate,Previous,Payment)
    SELECT ROW_NUMBER() OVER(ORDER BY u.UnitNo),u.UnitNo,u.OwnerID,r.CurrencyID,r.Area,r.MaintenanceFee,r.SinkingFund,
-          u.SendHardCopy,u.HandOverDate,
-          ISNULL(pb.NewBalance,0),ISNULL(p.Payment,0)
+          u.SendHardCopy,u.HandOverDate,pb.NewBalance,0
    FROM dbo.KTA_M_Unit u
    INNER JOIN dbo.KTA_M_RoomType r ON r.CompanyID=u.CompanyID AND r.LocationID=u.LocationID
                                   AND r.RoomType=u.RoomType
-   LEFT JOIN dbo.KTA_T_H_Billing pb ON pb.CompanyID=u.CompanyID AND pb.LocationID=u.LocationID
-                                   AND pb.UnitNo=u.UnitNo
-                                   AND CONVERT(varchar(6),pb.BillDate,112)=CONVERT(varchar(6),@PrevPeriod,112)
-   LEFT JOIN (
-      SELECT h.CompanyID,h.LocationID,h.UnitNo,
-             SUM(CASE WHEN d.RefNo='-' THEN 0 ELSE d.Amount END) Payment
-      FROM dbo.KTA_T_D_Outstanding d
-      INNER JOIN dbo.vw_KTA_T_H_Outstanding h ON h.KeyHD=d.KeyHD
-      WHERE h.CompanyID=@CompanyID AND h.LocationID=@LocationID
-        AND h.TxType IN ('W','B') AND h.LocationNo=''
-        AND d.RecordType IN ('3','4','5') AND d.RefNo<>'' AND d.RefDate<=h.EndDate
-        AND ((h.TxType='W' AND CONVERT(varchar(6),h.DocumentDate,112)=CONVERT(varchar(6),h.PrevPeriod,112)
-              AND CONVERT(varchar(6),d.RefDate,112)>=CONVERT(varchar(6),h.PrevPeriod,112))
-          OR (h.TxType='W' AND CONVERT(varchar(6),h.DocumentDate,112)<CONVERT(varchar(6),h.PrevPeriod,112)
-              AND d.RefDate>=h.StartDate)
-          OR (h.TxType='B' AND d.RefDate>=h.StartDate))
-      GROUP BY h.CompanyID,h.LocationID,h.UnitNo
-   ) p ON p.CompanyID=u.CompanyID AND p.LocationID=u.LocationID AND p.UnitNo=u.UnitNo
+   INNER JOIN dbo.KTA_T_H_Billing pb ON pb.CompanyID=u.CompanyID AND pb.LocationID=u.LocationID
+                                    AND pb.UnitNo=u.UnitNo
+                                    AND CONVERT(varchar(6),pb.BillDate,112)=CONVERT(varchar(6),@PrevPeriod,112)
    WHERE u.CompanyID=@CompanyID AND u.LocationID=@LocationID
-     AND u.Tower<>'' AND u.OwnerID<>''
-     AND EXISTS(SELECT 1 FROM dbo.KTA_T_H_Billing x
-                WHERE x.CompanyID=u.CompanyID AND x.LocationID=u.LocationID
-                  AND x.UnitNo=u.UnitNo
-                  AND CONVERT(varchar(6),x.BillDate,112)=CONVERT(varchar(6),@PrevPeriod,112));
+     AND u.Tower<>'' AND u.OwnerID<>'';
+
+   /* Only matching units are updated; unmatched rows retain Payment=0. */
+   UPDATE u
+      SET Payment=p.Payment
+   FROM #Units u
+   INNER JOIN #UnitPayment p ON p.CompanyID=@CompanyID
+                            AND p.LocationID=@LocationID
+                            AND p.UnitNo=u.UnitNo;
 
    /*
      Load LPC source rows once for all eligible units.
@@ -647,6 +663,7 @@ BEGIN
    END
 
    DROP TABLE #LPC_PEC;
+   DROP TABLE #UnitPayment;
    DROP TABLE #LPCEligibleDocument;
    DROP TABLE #LPCLastGroup;
    DROP TABLE #LPCLastRK;
