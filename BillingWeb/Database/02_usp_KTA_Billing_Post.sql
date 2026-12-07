@@ -174,24 +174,52 @@ BEGIN
    CREATE TABLE #BillingMonthly(RowNo int IDENTITY(1,1),DriverAccount varchar(100),SubtotalAmount money,SubtotalPowerUsage decimal(18,4),PeriodFrom smalldatetime,PeriodThru smalldatetime);
    INSERT #BillingMonthly(DriverAccount,SubtotalAmount,SubtotalPowerUsage,PeriodFrom,PeriodThru) SELECT LTRIM(RTRIM(C1)),CONVERT(money,C2),CASE WHEN ISNULL(C3,'')='' THEN NULL ELSE CONVERT(decimal(18,4),C3) END,CONVERT(smalldatetime,C4,120),CONVERT(smalldatetime,C5,120) FROM @BillingMonthly;
 
-   DECLARE @LPCPeriodText varchar(6);
+   DECLARE @LPCPeriodText varchar(6),@LPCDueCutoff smalldatetime;
    SET @LPCPeriodText=CONVERT(varchar(6),@Period,112);
+   SET @LPCDueCutoff=DATEADD(day,-1,CAST(@LPCPeriodText+
+       RIGHT('00'+CAST(@BillDateDay AS varchar(2)),2) AS smalldatetime));
+
+   /*
+     Pre-aggregate qualifying outstanding documents once.
+     OwnerID is part of the key to preserve the correlated EXISTS semantics
+     when a document number/TxType is associated with different owners.
+   */
+   CREATE TABLE #LPCEligibleDocument
+   (
+      CompanyID varchar(10) NOT NULL,
+      LocationID varchar(3) NOT NULL,
+      DocumentNo varchar(10) NOT NULL,
+      TxType varchar(1) NOT NULL,
+      OwnerID varchar(10) NOT NULL,
+      PRIMARY KEY CLUSTERED(CompanyID,LocationID,DocumentNo,TxType,OwnerID)
+   );
+
+   INSERT #LPCEligibleDocument(CompanyID,LocationID,DocumentNo,TxType,OwnerID)
+   SELECT a.CompanyID,a.LocationID,a.DocumentNo,a.TxType,a.OwnerID
+   FROM dbo.KTA_T_H_Outstanding a
+   INNER JOIN dbo.KTA_T_D_Outstanding b ON b.KeyHD=a.KeyHD
+   WHERE a.CompanyID=@CompanyID AND a.LocationID=@LocationID
+     AND b.RefNo<>''
+     AND a.DueDate<=@LPCDueCutoff
+     AND CASE WHEN b.RecordType='1' THEN b.RefDate ELSE b.RKDate END<=a.DueDate
+     AND CASE WHEN b.RecordType='1' THEN b.RefDate ELSE b.RKDate END<=@LPCDueCutoff
+   GROUP BY a.CompanyID,a.LocationID,a.DocumentNo,a.TxType,a.OwnerID
+   HAVING SUM(CASE WHEN b.RecordType='1' THEN b.Amount ELSE -b.Amount END)>0;
 
    CREATE TABLE #LPC(
       KeyHD int,DocumentNo varchar(10),DocumentDate smalldatetime,DueDate smalldatetime,
       IncomeCode varchar(3),CurrencyID varchar(3),UnitNo varchar(10),OwnerID varchar(10),
-      BillDate smalldatetime,RecordType varchar(2),RefNo varchar(10),RKDate smalldatetime,
-      Amount money,StartDate smalldatetime,EndDate smalldatetime,OffsetAmount money
+      RecordType varchar(2),RefNo varchar(10),RKDate smalldatetime,
+      Amount money,StartDate smalldatetime,EndDate smalldatetime
    );
 
    INSERT #LPC
    SELECT h.KeyHD,h.DocumentNo,h.DocumentDate,h.DueDate,h.IncomeCode,h.CurrencyID,h.UnitNo,h.OwnerID,
-          ISNULL(z.BillDate,h.DocumentDate),d.RecordType,d.RefNo,d.RKDate,d.Amount,
+          d.RecordType,d.RefNo,d.RKDate,d.Amount,
           CAST(CONVERT(varchar(6),@PrevPeriod,112)+RIGHT('00'+CAST(
              CASE WHEN @LPCPeriodText<=CONVERT(varchar(6),z1.StartingNewBilling,112)
                   THEN z1.PreviousBillDate ELSE z1.BillDate END AS varchar(2)),2) AS smalldatetime),
-          DATEADD(day,-1,CAST(@LPCPeriodText+RIGHT('00'+CAST(z1.BillDate AS varchar(2)),2) AS smalldatetime)),
-          ISNULL(dd.Amount,0)
+          DATEADD(day,-1,CAST(@LPCPeriodText+RIGHT('00'+CAST(z1.BillDate AS varchar(2)),2) AS smalldatetime))
    FROM dbo.KTA_T_H_Outstanding h
    INNER JOIN dbo.KTA_T_D_Outstanding d ON d.KeyHD=h.KeyHD
    INNER JOIN (
@@ -201,34 +229,17 @@ BEGIN
    ) ON y.CompanyID=h.CompanyID AND y.LocationID=h.LocationID AND y.UnitNo=h.UnitNo
    INNER JOIN dbo.KTA_M_Penalty z1 ON z1.CompanyID=h.CompanyID AND z1.LocationID=h.LocationID
    INNER JOIN #Units eligible ON eligible.UnitNo=h.UnitNo
-   LEFT JOIN dbo.KTA_T_D_Outstanding dd
-     INNER JOIN dbo.KTA_T_H_Outstanding hh
-       ON dd.KeyHD=hh.KeyHD AND dd.RecordType='1' AND dd.Amount<0
-     ON hh.DocumentNo=h.DocumentNo AND hh.TxType=h.TxType AND hh.UnitNo=h.UnitNo
-   LEFT JOIN (
-       SELECT bh.CompanyID,bh.LocationID,bh.UnitNo,bh.BillDate,bd.InvoiceNo,bd.IncomeCode
-       FROM dbo.KTA_T_D_Billing bd
-       INNER JOIN dbo.KTA_T_H_Billing bh ON bd.KeyHD=bh.KeyHD
-       WHERE bd.IncomeCode IN ('WOL','WOM')
-   ) z ON z.CompanyID=h.CompanyID AND z.LocationID=h.LocationID AND z.UnitNo=h.UnitNo
-       AND z.IncomeCode=h.IncomeCode AND z.InvoiceNo=h.DocumentNo
+   INNER JOIN #LPCEligibleDocument eligibleDoc
+     ON eligibleDoc.CompanyID=h.CompanyID
+    AND eligibleDoc.LocationID=h.LocationID
+    AND eligibleDoc.DocumentNo=h.DocumentNo
+    AND eligibleDoc.TxType=h.TxType
+    AND eligibleDoc.OwnerID=h.OwnerID
    WHERE x.Penalty='y'
      AND h.CompanyID=@CompanyID AND h.LocationID=@LocationID
      AND (h.PaidDate='' OR CONVERT(varchar(6),h.PaidDate,112)=CONVERT(varchar(6),@PrevPeriod,112))
      AND d.RefNo<>''
-     AND EXISTS(
-       SELECT a.CompanyID,a.LocationID,a.DocumentNo,a.TxType
-       FROM dbo.KTA_T_H_Outstanding a
-       INNER JOIN dbo.KTA_T_D_Outstanding b ON a.KeyHD=b.KeyHD
-       WHERE b.RefNo<>''
-         AND a.CompanyID=h.CompanyID AND a.LocationID=h.LocationID
-         AND a.DocumentNo=h.DocumentNo AND a.TxType=h.TxType AND a.OwnerID=h.OwnerID
-         AND a.DueDate<=DATEADD(day,-1,CAST(@LPCPeriodText+RIGHT('00'+CAST(z1.BillDate AS varchar(2)),2) AS smalldatetime))
-         AND CASE WHEN b.RecordType='1' THEN b.RefDate ELSE b.RKDate END<=a.DueDate
-         AND CASE WHEN b.RecordType='1' THEN b.RefDate ELSE b.RKDate END<=DATEADD(day,-1,CAST(@LPCPeriodText+RIGHT('00'+CAST(z1.BillDate AS varchar(2)),2) AS smalldatetime))
-       GROUP BY a.CompanyID,a.LocationID,a.DocumentNo,a.TxType
-       HAVING SUM(CASE WHEN b.RecordType='1' THEN b.Amount ELSE -b.Amount END)>0
-     );
+;
 
    CREATE CLUSTERED INDEX IX_LPC_Unit_KeyHD ON #LPC(UnitNo,KeyHD,RecordType,RKDate);
 
@@ -636,6 +647,7 @@ BEGIN
    END
 
    DROP TABLE #LPC_PEC;
+   DROP TABLE #LPCEligibleDocument;
    DROP TABLE #LPCLastGroup;
    DROP TABLE #LPCLastRK;
    DROP TABLE #LPCLastCharge;
